@@ -151,7 +151,6 @@ static bool clip_to_zone_boundary(const zone_t *z, const float *start, const flo
 
 static bool op_allowed_in_zone(const zone_t *z, ez_op_t op)
 {
-    if (!z->flags.enabled) return true; /* inactive zone blocks nothing */
     switch (op) {
         case OP_GCODE:      return z->flags.allow_gcode;
         case OP_JOG:        return z->flags.allow_jog;
@@ -181,7 +180,9 @@ static bool ez_check_travel(float *target, axes_signals_t axes, bool is_cartesia
 
         for (uint8_t i = 0; i < config.count; i++) {
             zone_t *z = &config.zones[i];
-            if (!z->flags.enabled || op_allowed_in_zone(z, op))
+            if (!z->flags.enabled)
+                continue;
+            if (op_allowed_in_zone(z, op))
                 continue;
 
             if (point_in_zone(z, p1[0], p1[1], p1[2]) ||
@@ -208,7 +209,9 @@ static void ez_apply_travel(float *target, float *position, work_envelope_t *env
 
         for (uint8_t i = 0; i < config.count; i++) {
             zone_t *z = &config.zones[i];
-            if (!z->flags.enabled || op_allowed_in_zone(z, OP_JOG))
+            if (!z->flags.enabled)
+                continue;
+            if (op_allowed_in_zone(z, OP_JOG))
                 continue;
 
             /* Already inside — freeze until user disables zone */
