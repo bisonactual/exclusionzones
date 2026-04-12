@@ -164,18 +164,34 @@ static ez_op_t current_op(void)
     return tc_macro_running ? OP_TOOLCHANGE : OP_GCODE;
 }
 
+/*
+   Tolerance-based "deep inside" check — uses strict inequality with tolerance
+   buffer so that sitting exactly on the boundary does not count as trapped.
+   This matches the ATCi keepout plugin pattern.
+*/
+static bool point_deep_in_zone(const zone_t *z, float x, float y, float zv)
+{
+    return x > (z->x_min + EZ_TOLERANCE) && x < (z->x_max - EZ_TOLERANCE) &&
+           y > (z->y_min + EZ_TOLERANCE) && y < (z->y_max - EZ_TOLERANCE) &&
+           zv > (z->z_min + EZ_TOLERANCE) && zv < (z->z_max - EZ_TOLERANCE);
+}
+
 /* ── Travel-limit hooks ───────────────────────────────────────────────────── */
 
 /*
-   check_travel_limits — called for G-code moves.
+   check_travel_limits — called for G-code moves (and jogs when jog_soft_limited is OFF).
    Return false to reject the move entirely.
 */
 static bool ez_check_travel(float *target, axes_signals_t axes, bool is_cartesian, work_envelope_t *envelope)
 {
     if (config.global_enabled) {
         float *pos = plan_get_position();
-        float p0[3] = { pos ? pos[X_AXIS] : 0.0f, pos ? pos[Y_AXIS] : 0.0f, pos ? pos[Z_AXIS] : 0.0f };
-        float p1[3] = { target[X_AXIS], target[Y_AXIS], target[Z_AXIS] };
+        float x0 = pos ? pos[X_AXIS] : 0.0f;
+        float y0 = pos ? pos[Y_AXIS] : 0.0f;
+        float z0 = pos ? pos[Z_AXIS] : 0.0f;
+        float xt = target[X_AXIS];
+        float yt = target[Y_AXIS];
+        float zt = target[Z_AXIS];
         ez_op_t op = current_op();
 
         for (uint8_t i = 0; i < config.count; i++) {
@@ -185,9 +201,23 @@ static bool ez_check_travel(float *target, axes_signals_t axes, bool is_cartesia
             if (op_allowed_in_zone(z, op))
                 continue;
 
-            if (point_in_zone(z, p1[0], p1[1], p1[2]) ||
-                segment_intersects_zone(z, p0, p1)) {
-                report_message("EZ: Move blocked by exclusion zone", Message_Warning);
+            /* Target deep inside zone — block */
+            if (point_deep_in_zone(z, xt, yt, zt)) {
+                if (point_deep_in_zone(z, x0, y0, z0))
+                    report_message("EZ: Inside exclusion zone — disable zone to move out", Message_Warning);
+                else
+                    report_message("EZ: Target inside exclusion zone", Message_Warning);
+                return false;
+            }
+
+            /* Segment crosses zone — block */
+            float p0[3] = { x0, y0, z0 };
+            float p1[3] = { xt, yt, zt };
+            if (segment_intersects_zone(z, p0, p1)) {
+                if (point_deep_in_zone(z, x0, y0, z0))
+                    report_message("EZ: Inside exclusion zone — disable zone to move out", Message_Warning);
+                else
+                    report_message("EZ: Move crosses exclusion zone", Message_Warning);
                 return false;
             }
         }
@@ -198,14 +228,15 @@ static bool ez_check_travel(float *target, axes_signals_t axes, bool is_cartesia
 }
 
 /*
-   apply_travel_limits — called for jog moves.
+   apply_travel_limits — called for jog moves (when jog_soft_limited is ON).
    Clip the target to the zone boundary instead of outright rejecting.
 */
 static void ez_apply_travel(float *target, float *position, work_envelope_t *envelope)
 {
     if (config.global_enabled) {
-        float p0[3] = { position[X_AXIS], position[Y_AXIS], position[Z_AXIS] };
-        float p1[3] = { target[X_AXIS],   target[Y_AXIS],   target[Z_AXIS] };
+        float x0 = position[X_AXIS];
+        float y0 = position[Y_AXIS];
+        float z0 = position[Z_AXIS];
 
         for (uint8_t i = 0; i < config.count; i++) {
             zone_t *z = &config.zones[i];
@@ -214,22 +245,32 @@ static void ez_apply_travel(float *target, float *position, work_envelope_t *env
             if (op_allowed_in_zone(z, OP_JOG))
                 continue;
 
-            /* Already inside — freeze until user disables zone */
-            if (point_in_zone(z, p0[0], p0[1], p0[2])) {
+            /* Already deep inside — freeze all axes until user disables zone */
+            if (point_deep_in_zone(z, x0, y0, z0)) {
                 report_message("EZ: Inside exclusion zone — disable zone to jog out", Message_Warning);
                 memcpy(target, position, sizeof(float) * N_AXIS);
                 return;
             }
 
-            /* Clip at boundary */
-            if (segment_intersects_zone(z, p0, p1)) {
+            float xt = target[X_AXIS];
+            float yt = target[Y_AXIS];
+            float zt = target[Z_AXIS];
+
+            bool target_inside = point_deep_in_zone(z, xt, yt, zt);
+            float p0[3] = { x0, y0, z0 };
+            float p1[3] = { xt, yt, zt };
+            bool intersects = segment_intersects_zone(z, p0, p1);
+
+            if (target_inside || intersects) {
                 float clipped[N_AXIS];
                 if (clip_to_zone_boundary(z, position, target, clipped)) {
                     report_message("EZ: Jog clipped at exclusion boundary", Message_Warning);
                     memcpy(target, clipped, sizeof(float) * N_AXIS);
-                    p1[0] = target[X_AXIS];
-                    p1[1] = target[Y_AXIS];
-                    p1[2] = target[Z_AXIS];
+                } else {
+                    /* Clipping failed (e.g. start on boundary) — freeze as fallback */
+                    report_message("EZ: Jog blocked at exclusion boundary", Message_Warning);
+                    memcpy(target, position, sizeof(float) * N_AXIS);
+                    return;
                 }
             }
         }
@@ -400,24 +441,9 @@ static void ez_load(void)
 
     for (uint8_t i = 0; i < config.count; i++)
         zone_normalize(&config.zones[i]);
-}
 
-/* ── Public init ──────────────────────────────────────────────────────────── */
-
-void exclusion_zones_init(void)
-{
-    static setting_details_t settings = {
-        .load    = ez_load,
-        .save    = ez_save,
-        .restore = ez_restore
-    };
-
-    if ((nvs_addr = nvs_alloc(sizeof(config)))) {
-        settings_register(&settings);
-
-        /* Hook into grblHAL — must happen here in init, not in the
-           NVS load callback, so the function-pointer chain is set up
-           at a deterministic point during startup. */
+    /* Hook into grblHAL — only once (matches ATCi plugin pattern) */
+    if (prev_check_travel_limits == NULL) {
         prev_check_travel_limits = grbl.check_travel_limits;
         grbl.check_travel_limits = ez_check_travel;
 
@@ -438,7 +464,21 @@ void exclusion_zones_init(void)
 
         prev_on_tool_changed = grbl.on_tool_changed;
         grbl.on_tool_changed = ez_tool_changed;
+    }
+}
 
+/* ── Public init ──────────────────────────────────────────────────────────── */
+
+void exclusion_zones_init(void)
+{
+    static setting_details_t settings = {
+        .load    = ez_load,
+        .save    = ez_save,
+        .restore = ez_restore
+    };
+
+    if ((nvs_addr = nvs_alloc(sizeof(config)))) {
+        settings_register(&settings);
         report_message("Exclusion Zones v1.0.0 initialized", Message_Info);
     }
 }
