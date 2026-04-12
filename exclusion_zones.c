@@ -11,11 +11,19 @@
     bit 2 = allow_toolchange  (Tool-change macros may enter)
     bit 3 = enabled           (Zone is active)
 
+  Zone 0 is reserved for the ATCi plugin — it mirrors settings $684-$687
+  (X min, Y min, X max, Y max) with Z undefined (blocks all depths).
+  It bans gcode and jog but allows toolchange. Cannot be written or deleted
+  via $ZONE commands.
+
+  If a zone has z_min == 0 and z_max == 0, the Z axis is ignored and the
+  zone blocks at all depths.
+
   Commands:
     $EXCLUSION=1 / $EXCLUSION=0                              — global enable/disable
-    $ZONE                                                    — list all zones
-    $ZONE=n,xmin,ymin,zmin,xmax,ymax,zmax,flags             — set/update zone
-    $ZONE-n                                                  — delete zone n
+    $ZONE                                                    — list active zones
+    $ZONE=n,xmin,ymin,zmin,xmax,ymax,zmax[,flags]           — set/update zone (n >= 1)
+    $ZONE-n                                                  — delete zone n (n >= 1)
 
   Realtime report appends: |EZ:EZ  (E=enabled, Z=inside a zone)
 */
@@ -40,6 +48,12 @@
 
 #include "exclusion_zones.h"
 
+/* ── ATCi setting IDs (must match sienci-atci-plugin) ─────────────────────── */
+#define ATCI_SETTING_X_MIN 684
+#define ATCI_SETTING_Y_MIN 685
+#define ATCI_SETTING_X_MAX 686
+#define ATCI_SETTING_Y_MAX 687
+
 /* ── Static state ─────────────────────────────────────────────────────────── */
 
 static ez_config_t config;
@@ -63,7 +77,55 @@ static void ez_save(void);
 static void ez_load(void);
 static void ez_restore(void);
 
+/* ── Zone 0 ATCi sync ────────────────────────────────────────────────────── */
+
+/*
+   Sync zone 0 from ATCi settings $684-$687.
+   Zone 0: X/Y from ATCi, Z undefined (0/0 = all depths),
+   flags = enabled + allow_toolchange only (0x0C = bits 2+3).
+*/
+static void sync_zone0_from_atci(void)
+{
+    setting_id_t ids[4] = { ATCI_SETTING_X_MIN, ATCI_SETTING_Y_MIN,
+                            ATCI_SETTING_X_MAX, ATCI_SETTING_Y_MAX };
+    float vals[4] = { 0 };
+
+    for (int i = 0; i < 4; i++) {
+        setting_detail_t *s = setting_get_details(ids[i], NULL);
+        if (s)
+            vals[i] = setting_get_float_value(s, 0);
+    }
+
+    zone_t *z = &config.zones[0];
+    z->x_min = fminf(vals[0], vals[2]);
+    z->y_min = fminf(vals[1], vals[3]);
+    z->z_min = 0.0f;
+    z->x_max = fmaxf(vals[0], vals[2]);
+    z->y_max = fmaxf(vals[1], vals[3]);
+    z->z_max = 0.0f;
+    /* enabled + allow_toolchange only */
+    z->flags.value = 0x0C;
+
+    if (config.count < 1)
+        config.count = 1;
+}
+
+/* Delayed task callback — gives ATCi plugin time to register its settings */
+static void sync_zone0_delayed(void *data)
+{
+    sync_zone0_from_atci();
+}
+
 /* ── Zone geometry helpers ────────────────────────────────────────────────── */
+
+/*
+   Is Z "undefined" for this zone? If both z_min and z_max are 0,
+   the zone applies at all depths.
+*/
+static inline bool zone_z_undefined(const zone_t *z)
+{
+    return z->z_min == 0.0f && z->z_max == 0.0f;
+}
 
 static inline void zone_normalize(zone_t *z)
 {
@@ -75,24 +137,40 @@ static inline void zone_normalize(zone_t *z)
 
 static bool point_in_zone(const zone_t *z, float x, float y, float zv)
 {
-    return x >= z->x_min && x <= z->x_max &&
-           y >= z->y_min && y <= z->y_max &&
-           zv >= z->z_min && zv <= z->z_max;
+    bool xy = x >= z->x_min && x <= z->x_max &&
+              y >= z->y_min && y <= z->y_max;
+    if (!xy) return false;
+    if (zone_z_undefined(z)) return true; /* all depths */
+    return zv >= z->z_min && zv <= z->z_max;
 }
 
 /*
-   3D Liang-Barsky segment/box intersection test.
-   Returns true if the segment from p0 to p1 passes through the zone
-   (shrunk by EZ_TOLERANCE so boundary-grazing moves are allowed).
+   Tolerance-based "deep inside" check — strict inequality with tolerance
+   buffer so sitting exactly on the boundary does not count as trapped.
+*/
+static bool point_deep_in_zone(const zone_t *z, float x, float y, float zv)
+{
+    bool xy = x > (z->x_min + EZ_TOLERANCE) && x < (z->x_max - EZ_TOLERANCE) &&
+              y > (z->y_min + EZ_TOLERANCE) && y < (z->y_max - EZ_TOLERANCE);
+    if (!xy) return false;
+    if (zone_z_undefined(z)) return true;
+    return zv > (z->z_min + EZ_TOLERANCE) && zv < (z->z_max - EZ_TOLERANCE);
+}
+
+/*
+   2D/3D Liang-Barsky segment/box intersection test.
+   If Z is undefined, only checks X/Y (2D).
+   Zone is shrunk by EZ_TOLERANCE so boundary-grazing moves are allowed.
 */
 static bool segment_intersects_zone(const zone_t *z, const float *p0, const float *p1)
 {
     float t0 = 0.0f, t1 = 1.0f;
+    int dims = zone_z_undefined(z) ? 2 : 3;
     float d[3]  = { p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2] };
     float lo[3] = { z->x_min + EZ_TOLERANCE, z->y_min + EZ_TOLERANCE, z->z_min + EZ_TOLERANCE };
     float hi[3] = { z->x_max - EZ_TOLERANCE, z->y_max - EZ_TOLERANCE, z->z_max - EZ_TOLERANCE };
 
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < dims; i++) {
         float p_neg = -d[i], q_neg = p0[i] - lo[i];
         float p_pos =  d[i], q_pos = hi[i] - p0[i];
         if (p_neg == 0.0f && p_pos == 0.0f) {
@@ -112,16 +190,17 @@ static bool segment_intersects_zone(const zone_t *z, const float *p0, const floa
 
 /*
    Clip a segment at the first entry point into a zone.
-   Writes the clipped endpoint into `clipped` and returns true if clipping occurred.
+   If Z is undefined, only clips X/Y.
 */
 static bool clip_to_zone_boundary(const zone_t *z, const float *start, const float *end, float *clipped)
 {
     float t0 = 0.0f, t1 = 1.0f;
+    int dims = zone_z_undefined(z) ? 2 : 3;
     float d[3]  = { end[0] - start[0], end[1] - start[1], end[2] - start[2] };
     float lo[3] = { z->x_min, z->y_min, z->z_min };
     float hi[3] = { z->x_max, z->y_max, z->z_max };
 
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < dims; i++) {
         float p_neg = -d[i], q_neg = start[i] - lo[i];
         float p_pos =  d[i], q_pos = hi[i] - start[i];
         if (p_neg == 0.0f && p_pos == 0.0f) {
@@ -141,7 +220,8 @@ static bool clip_to_zone_boundary(const zone_t *z, const float *start, const flo
         memcpy(clipped, end, sizeof(float) * N_AXIS);
         clipped[X_AXIS] = start[0] + t0 * d[0];
         clipped[Y_AXIS] = start[1] + t0 * d[1];
-        clipped[Z_AXIS] = start[2] + t0 * d[2];
+        if (!zone_z_undefined(z))
+            clipped[Z_AXIS] = start[2] + t0 * d[2];
         return true;
     }
     return false;
@@ -162,18 +242,6 @@ static bool op_allowed_in_zone(const zone_t *z, ez_op_t op)
 static ez_op_t current_op(void)
 {
     return tc_macro_running ? OP_TOOLCHANGE : OP_GCODE;
-}
-
-/*
-   Tolerance-based "deep inside" check — uses strict inequality with tolerance
-   buffer so that sitting exactly on the boundary does not count as trapped.
-   This matches the ATCi keepout plugin pattern.
-*/
-static bool point_deep_in_zone(const zone_t *z, float x, float y, float zv)
-{
-    return x > (z->x_min + EZ_TOLERANCE) && x < (z->x_max - EZ_TOLERANCE) &&
-           y > (z->y_min + EZ_TOLERANCE) && y < (z->y_max - EZ_TOLERANCE) &&
-           zv > (z->z_min + EZ_TOLERANCE) && zv < (z->z_max - EZ_TOLERANCE);
 }
 
 /* ── Travel-limit hooks ───────────────────────────────────────────────────── */
@@ -296,9 +364,11 @@ static void ez_tool_changed(tool_data_t *tool)
 
 /* ── $ command handler ─────────────────────────────────────────────────────
    $EXCLUSION=1 / $EXCLUSION=0   — global enable/disable
-   $ZONE                         — list all zones
-   $ZONE=n,xmin,ymin,zmin,xmax,ymax,zmax[,flags]  — set/add zone
-   $ZONE-n                       — delete zone n
+   $ZONE                         — list active zones only
+   $ZONE=n,xmin,ymin,zmin,xmax,ymax,zmax[,flags]  — set/add zone (n >= 1)
+   $ZONE-n                       — delete zone n (n >= 1)
+
+   Zone 0 is reserved for ATCi and cannot be written or deleted.
 
    flags byte: bit0=allow_gcode, bit1=allow_jog, bit2=allow_toolchange, bit3=enabled
    If flags < 8 the enabled bit is set automatically for convenience.
@@ -321,6 +391,10 @@ static status_code_t ez_sys_command(sys_state_t state, char *line)
     /* ── $ZONE-n  (delete) ── */
     if (strncmp(line, "ZONE-", 5) == 0) {
         uint8_t slot = (uint8_t)atoi(line + 5);
+        if (slot == 0) {
+            report_message("EZ: Zone 0 is reserved for ATCi", Message_Warning);
+            return Status_InvalidStatement;
+        }
         if (slot >= config.count)
             return Status_InvalidStatement;
         memmove(&config.zones[slot],
@@ -343,6 +417,10 @@ static status_code_t ez_sys_command(sys_state_t state, char *line)
                             &slot, &xmin, &ymin, &zmin, &xmax, &ymax, &zmax, &flags);
         if (parsed < 7)
             return Status_InvalidStatement;
+        if (slot == 0) {
+            report_message("EZ: Zone 0 is reserved for ATCi", Message_Warning);
+            return Status_InvalidStatement;
+        }
         if (slot >= EZ_MAX_ZONES)
             return Status_InvalidStatement;
 
@@ -361,14 +439,22 @@ static status_code_t ez_sys_command(sys_state_t state, char *line)
         return Status_OK;
     }
 
-    /* ── $ZONE  (list all) ── */
+    /* ── $ZONE  (list active zones only) ── */
     if (strcmp(line, "ZONE") == 0) {
-        snprintf(buf, sizeof(buf), "[EZ:%s,%d zones]",
-                 config.global_enabled ? "enabled" : "disabled", config.count);
+        /* Re-sync zone 0 from ATCi settings before listing */
+        sync_zone0_from_atci();
+
+        uint8_t active = 0;
+        for (uint8_t i = 0; i < config.count; i++) {
+            if (config.zones[i].flags.enabled) active++;
+        }
+        snprintf(buf, sizeof(buf), "[EZ:%s,%d active]",
+                 config.global_enabled ? "enabled" : "disabled", active);
         hal.stream.write(buf);
         hal.stream.write(ASCII_EOL);
         for (uint8_t i = 0; i < config.count; i++) {
             zone_t *z = &config.zones[i];
+            if (!z->flags.enabled) continue;
             snprintf(buf, sizeof(buf),
                      "[ZONE:%d|%.2f,%.2f,%.2f,%.2f,%.2f,%.2f|%u]",
                      i, z->x_min, z->y_min, z->z_min,
@@ -391,7 +477,7 @@ static void ez_report_options(bool newopt)
 {
     if (on_report_options) on_report_options(newopt);
     if (!newopt)
-        report_plugin("Exclusion Zones", "1.0.0");
+        report_plugin("Exclusion Zones", "1.1.0");
 }
 
 static void ez_realtime_report(stream_write_ptr stream_write, report_tracking_flags_t report)
@@ -442,7 +528,10 @@ static void ez_load(void)
     for (uint8_t i = 0; i < config.count; i++)
         zone_normalize(&config.zones[i]);
 
-    /* Hook into grblHAL — only once (matches ATCi plugin pattern) */
+    /* Sync zone 0 from ATCi settings after a delay so ATCi has time to register */
+    task_add_delayed(sync_zone0_delayed, NULL, 5000);
+
+    /* Hook into grblHAL — only once */
     if (prev_check_travel_limits == NULL) {
         prev_check_travel_limits = grbl.check_travel_limits;
         grbl.check_travel_limits = ez_check_travel;
@@ -479,7 +568,7 @@ void exclusion_zones_init(void)
 
     if ((nvs_addr = nvs_alloc(sizeof(config)))) {
         settings_register(&settings);
-        report_message("Exclusion Zones v1.0.0 initialized", Message_Info);
+        report_message("Exclusion Zones v1.1.0 initialized", Message_Info);
     }
 }
 

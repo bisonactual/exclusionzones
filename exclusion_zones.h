@@ -4,11 +4,17 @@
   Multi-zone 3D exclusion/inclusion system with per-operation permission flags.
   Compatible with the Sienci ATCi keepout plugin hook architecture.
 
+  Zone 0 is reserved for the ATCi plugin — it mirrors settings $684-$687
+  and blocks gcode/jog at all depths, allowing only toolchange.
+
+  If a zone has z_min == 0 and z_max == 0, the Z axis is ignored and the
+  zone blocks at all depths.
+
   Commands:
     $EXCLUSION=1 / $EXCLUSION=0                              — global enable/disable
-    $ZONE                                                    — list all zones
-    $ZONE=n,xmin,ymin,zmin,xmax,ymax,zmax,flags             — set/update zone
-    $ZONE-n                                                  — delete zone n
+    $ZONE                                                    — list active zones
+    $ZONE=n,xmin,ymin,zmin,xmax,ymax,zmax,flags             — set/update zone (n >= 1)
+    $ZONE-n                                                  — delete zone n (n >= 1)
 */
 
 #ifndef _EXCLUSION_ZONES_H_
